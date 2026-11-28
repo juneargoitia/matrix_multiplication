@@ -6,3 +6,7 @@
 # Python caches
 __pycache__/
 *.pyc
+
+*.exe
+_omp_probe.*
+results_test/
