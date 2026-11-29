@@ -2,12 +2,21 @@ from __future__ import annotations
 
 import math
 import os
+import sys
+import threading
+import time
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from pyspark.sql import SparkSession
 
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
 from src.matrix_utils import BlockIndex, BlockMap, assemble_from_blocks, split_into_blocks
+from src.system_info import get_process_tree_rss_mb
 
 BLAS_ENV_VARS: Dict[str, str] = {
     "OMP_NUM_THREADS": "1",
@@ -17,15 +26,64 @@ BLAS_ENV_VARS: Dict[str, str] = {
     "NUMEXPR_NUM_THREADS": "1",
 }
 
+class RssSampler:
+
+    def __init__(self, interval_s: float = 0.05) -> None:
+        self.interval_s = interval_s
+        self.peak_rss_mb: float = 0.0
+        self.samples_mb: List[float] = []
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def _run(self) -> None:
+        while not self._stop_event.is_set():
+            info = get_process_tree_rss_mb()
+            rss = float(info["rss_mb"])
+            self.samples_mb.append(rss)
+            if rss > self.peak_rss_mb:
+                self.peak_rss_mb = rss
+            self._stop_event.wait(self.interval_s)
+
+    def start(self) -> None:
+        info = get_process_tree_rss_mb()
+        self.peak_rss_mb = float(info["rss_mb"])
+        self.samples_mb.append(self.peak_rss_mb)
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> float:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+        info = get_process_tree_rss_mb()
+        final_rss = float(info["rss_mb"])
+        if final_rss > self.peak_rss_mb:
+            self.peak_rss_mb = final_rss
+        return self.peak_rss_mb
+
+
+def _configure_pyspark_python_env() -> str:
+    python_exe = sys.executable
+    os.environ.setdefault("PYSPARK_PYTHON", python_exe)
+    os.environ.setdefault("PYSPARK_DRIVER_PYTHON", python_exe)
+    return python_exe
+
 
 def build_spark_session(
-    master: str = "local[*]",
+    master: str = "local[1]",
     app_name: str = "Assignment4BlockMatmul",
+    driver_memory: str = "2g",
     extra_conf: Optional[Dict[str, str]] = None,
 ) -> SparkSession:
+    python_exe = _configure_pyspark_python_env()
+
     builder = (
         SparkSession.builder.master(master)
         .appName(app_name)
+        .config("spark.driver.memory", driver_memory)
+        .config("spark.pyspark.python", python_exe)
+        .config("spark.pyspark.driver.python", python_exe)
+        .config("spark.executorEnv.PYSPARK_PYTHON", python_exe)
         .config("spark.executorEnv.OMP_NUM_THREADS", "1")
         .config("spark.executorEnv.OPENBLAS_NUM_THREADS", "1")
         .config("spark.executorEnv.MKL_NUM_THREADS", "1")
@@ -41,6 +99,11 @@ def _init_blas_single_thread() -> None:
         os.environ[key] = val
 
 
+def estimate_shuffle_bytes(n: int, block_size: int) -> int:
+    nb = math.ceil(n / block_size)
+    return int(nb * 8 * (n**2))
+
+
 def spark_block_matmul(
     spark: SparkSession,
     a: np.ndarray,
@@ -53,63 +116,72 @@ def spark_block_matmul(
     if block_size <= 0:
         raise ValueError("block_size must be positive.")
 
-    import time
-
+    sampler = RssSampler(interval_s=0.05)
+    sampler.start()
     t_start = time.perf_counter()
 
-    n = a.shape[0]
-    num_blocks = math.ceil(n / block_size)
-    parts = num_partitions if num_partitions is not None else max(1, spark.sparkContext.defaultParallelism)
+    try:
+        n = a.shape[0]
+        num_blocks_1d = math.ceil(n / block_size)
+        total_output_blocks = num_blocks_1d * num_blocks_1d
 
-    blocks_a = split_into_blocks(a, block_size)
-    blocks_b = split_into_blocks(b, block_size)
+        default_parts = max(
+            1, min(spark.sparkContext.defaultParallelism, max(num_blocks_1d, total_output_blocks))
+        )
+        parts = num_partitions if num_partitions is not None else default_parts
+        parts = max(1, parts)
 
-    # Index blocks by shared inner dimension k:
-    # A blocks grouped by k -> (k, (i, A_ik))
-    # B blocks grouped by k -> (k, (j, B_kj))
-    a_by_k: List[Tuple[int, Tuple[int, np.ndarray]]] = [
-        (k, (i, blk)) for (i, k), blk in blocks_a.items()
-    ]
-    b_by_k: List[Tuple[int, Tuple[int, np.ndarray]]] = [
-        (k, (j, blk)) for (k, j), blk in blocks_b.items()
-    ]
+        blocks_a = split_into_blocks(a, block_size)
+        blocks_b = split_into_blocks(b, block_size)
 
-    t_compute_start = time.perf_counter()
+        a_by_k: List[Tuple[int, Tuple[int, np.ndarray]]] = [
+            (k, (i, blk)) for (i, k), blk in blocks_a.items()
+        ]
+        b_by_k: List[Tuple[int, Tuple[int, np.ndarray]]] = [
+            (k, (j, blk)) for (k, j), blk in blocks_b.items()
+        ]
 
-    rdd_a = spark.sparkContext.parallelize(a_by_k, numSlices=parts)
-    rdd_b = spark.sparkContext.parallelize(b_by_k, numSlices=parts)
+        t_action_start = time.perf_counter()
 
-    def emit_partial_products(record):
-        _init_blas_single_thread()
-        _k, (a_list, b_list) = record
-        partials: List[Tuple[BlockIndex, np.ndarray]] = []
-        for i, a_ik in a_list:
-            for j, b_kj in b_list:
-                partials.append(((i, j), a_ik @ b_kj))
-        return partials
+        rdd_a = spark.sparkContext.parallelize(a_by_k, numSlices=min(parts, max(1, len(a_by_k))))
+        rdd_b = spark.sparkContext.parallelize(b_by_k, numSlices=min(parts, max(1, len(b_by_k))))
 
-    def add_blocks(acc: np.ndarray, nxt: np.ndarray) -> np.ndarray:
-        _init_blas_single_thread()
-        return acc + nxt
+        def emit_partial_products(record):
+            _init_blas_single_thread()
+            _k, (a_list, b_list) = record
+            partials: List[Tuple[BlockIndex, np.ndarray]] = []
+            for i, a_ik in a_list:
+                for j, b_kj in b_list:
+                    partials.append(((i, j), a_ik @ b_kj))
+            return partials
 
-    result_blocks_list = (
-        rdd_a.cogroup(rdd_b, numPartitions=parts)
-        .flatMap(emit_partial_products)
-        .reduceByKey(add_blocks, numPartitions=parts)
-        .collect()
-    )
+        def add_blocks(acc: np.ndarray, nxt: np.ndarray) -> np.ndarray:
+            _init_blas_single_thread()
+            return acc + nxt
 
-    t_compute_end = time.perf_counter()
+        reduce_parts = min(parts, max(1, total_output_blocks))
+        result_blocks_list = (
+            rdd_a.cogroup(rdd_b, numPartitions=min(parts, max(1, num_blocks_1d)))
+            .flatMap(emit_partial_products)
+            .reduceByKey(add_blocks, numPartitions=reduce_parts)
+            .collect()
+        )
 
-    blocks_c: BlockMap = {idx: blk for idx, blk in result_blocks_list}
-    c = assemble_from_blocks(blocks_c, n, block_size, dtype=blocks_c[(0, 0)].dtype)
+        t_action_end = time.perf_counter()
 
-    t_end = time.perf_counter()
+        blocks_c: BlockMap = {idx: blk for idx, blk in result_blocks_list}
+        c = assemble_from_blocks(blocks_c, n, block_size, dtype=blocks_c[(0, 0)].dtype)
+        t_end = time.perf_counter()
+    finally:
+        peak_rss_mb = sampler.stop()
 
     timings = {
-        "compute_and_collect_s": t_compute_end - t_compute_start,
+        "spark_action_s": t_action_end - t_action_start,
         "end_to_end_s": t_end - t_start,
-        "num_blocks_1d": float(num_blocks),
-        "num_partitions": float(parts),
+        "num_blocks_1d": float(num_blocks_1d),
+        "active_k_keys": float(num_blocks_1d),
+        "num_partitions": float(reduce_parts),
+        "est_shuffle_mb": float(estimate_shuffle_bytes(n, block_size) / (1024**2)),
+        "peak_rss_mb": peak_rss_mb,
     }
     return c, timings
