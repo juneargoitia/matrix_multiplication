@@ -61,30 +61,42 @@ def get_process_tree_rss_mb(root_pid: Optional[int] = None) -> Dict[str, Any]:
     }
 
 
-def query_spark_rest_api(base_url: str = "http://localhost:4040") -> Optional[Dict[str, Any]]:
+def query_spark_rest_metrics(base_url: str = "http://localhost:4040") -> Dict[str, Any]:
+    empty: Dict[str, Any] = {
+        "rest_available": False,
+        "app_id": "",
+        "stages_count": 0,
+        "stage_run_time_ms_sum": 0,
+        "shuffle_read_bytes": 0,
+        "shuffle_write_bytes": 0,
+    }
     try:
         with urlopen(f"{base_url}/api/v1/applications", timeout=1.0) as resp:
             apps = json.loads(resp.read().decode("utf-8"))
         if not apps:
-            return None
-        app_id = apps[0].get("id")
+            return empty
+        app_id = str(apps[0].get("id", ""))
         if not app_id:
-            return {"apps": apps}
+            return empty
 
-        with urlopen(f"{base_url}/api/v1/applications/{app_id}/executors", timeout=1.0) as resp:
-            executors = json.loads(resp.read().decode("utf-8"))
         with urlopen(f"{base_url}/api/v1/applications/{app_id}/stages", timeout=1.0) as resp:
             stages = json.loads(resp.read().decode("utf-8"))
 
+        shuffle_read = sum(int(s.get("shuffleReadBytes", 0)) for s in stages)
+        shuffle_write = sum(int(s.get("shuffleWriteBytes", 0)) for s in stages)
+        stage_time_ms = sum(int(s.get("executorRunTime", 0)) for s in stages)
+
         return {
+            "rest_available": True,
             "app_id": app_id,
-            "executors_count": len(executors),
             "stages_count": len(stages),
-            "total_shuffle_read_bytes": sum(int(s.get("shuffleReadBytes", 0)) for s in stages),
-            "total_shuffle_write_bytes": sum(int(s.get("shuffleWriteBytes", 0)) for s in stages),
+            "stage_run_time_ms_sum": stage_time_ms,
+            "shuffle_read_bytes": shuffle_read,
+            "shuffle_write_bytes": shuffle_write,
         }
     except (URLError, TimeoutError, ValueError, OSError):
-        return None
+        return empty
+
 
 def collect_system_info() -> Dict[str, Any]:
     vm = psutil.virtual_memory()

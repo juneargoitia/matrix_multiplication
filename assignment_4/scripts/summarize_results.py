@@ -68,7 +68,14 @@ def main(argv: List[str] | None = None) -> None:
     )
 
     ok_df = measured[measured["status"] == "ok"].copy()
-    for col in ["setup_s", "spark_action_s", "end_to_end_s", "peak_rss_mb"]:
+    for col in [
+        "setup_s",
+        "spark_action_s",
+        "end_to_end_s",
+        "peak_rss_mb",
+        "rest_shuffle_read_bytes",
+        "rest_shuffle_write_bytes",
+    ]:
         if col in ok_df.columns:
             ok_df[col] = pd.to_numeric(ok_df[col], errors="coerce")
 
@@ -87,6 +94,8 @@ def main(argv: List[str] | None = None) -> None:
         rss_iqr_mb=("peak_rss_mb", iqr_series),
         rss_q25_mb=("peak_rss_mb", q25_series),
         rss_q75_mb=("peak_rss_mb", q75_series),
+        shuffle_read_bytes_median=("rest_shuffle_read_bytes", "median"),
+        shuffle_write_bytes_median=("rest_shuffle_write_bytes", "median"),
     )
 
     summary = pd.merge(status_counts, agg_df, on=group_cols, how="left")
@@ -124,19 +133,18 @@ def main(argv: List[str] | None = None) -> None:
     summary = summary.merge(numpy_base, on="n", how="left")
     summary = summary.merge(local_base, on=["n", "block_size"], how="left")
 
+    summary["speedup_vs_numpy"] = np.where(
+        (summary["numpy_seq_median_s"] > 0) & (summary["action_median_s"] > 0),
+        summary["numpy_seq_median_s"] / summary["action_median_s"],
+        np.nan,
+    )
+    summary["speedup_vs_local_block"] = np.where(
+        (summary["local_block_median_s"] > 0) & (summary["action_median_s"] > 0),
+        summary["local_block_median_s"] / summary["action_median_s"],
+        np.nan,
+    )
     summary["overhead_vs_numpy_s"] = summary["action_median_s"] - summary["numpy_seq_median_s"]
-    summary["overhead_ratio_vs_numpy"] = np.where(
-        summary["numpy_seq_median_s"] > 0,
-        summary["action_median_s"] / summary["numpy_seq_median_s"],
-        np.nan,
-    )
     summary["overhead_vs_local_block_s"] = summary["action_median_s"] - summary["local_block_median_s"]
-    summary["overhead_ratio_vs_local_block"] = np.where(
-        summary["local_block_median_s"] > 0,
-        summary["action_median_s"] / summary["local_block_median_s"],
-        np.nan,
-    )
-
     summary["median_s"] = summary["action_median_s"]
 
     args.output.parent.mkdir(parents=True, exist_ok=True)

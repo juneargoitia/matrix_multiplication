@@ -16,7 +16,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.matrix_utils import BlockIndex, BlockMap, assemble_from_blocks, split_into_blocks
-from src.system_info import get_process_tree_rss_mb
+from src.system_info import get_process_tree_rss_mb, query_spark_rest_metrics
 
 BLAS_ENV_VARS: Dict[str, str] = {
     "OMP_NUM_THREADS": "1",
@@ -104,11 +104,19 @@ def estimate_shuffle_bytes(n: int, block_size: int) -> int:
     return int(nb * 8 * (n**2))
 
 
+def recommended_partitions(n: int, block_size: int, workers: int) -> int:
+    nb = max(1, math.ceil(n / block_size))
+    total_out = nb * nb
+    target = max(nb, 4 * max(1, workers))
+    return max(1, min(target, max(total_out, 4 * max(1, workers))))
+
+
 def spark_block_matmul(
     spark: SparkSession,
     a: np.ndarray,
     b: np.ndarray,
     block_size: int,
+    workers: int = 1,
     num_partitions: Optional[int] = None,
 ) -> Tuple[np.ndarray, Dict[str, float]]:
     if a.shape != b.shape or a.ndim != 2 or a.shape[0] != a.shape[1]:
@@ -123,12 +131,11 @@ def spark_block_matmul(
     try:
         n = a.shape[0]
         num_blocks_1d = math.ceil(n / block_size)
-        total_output_blocks = num_blocks_1d * num_blocks_1d
-
-        default_parts = max(
-            1, min(spark.sparkContext.defaultParallelism, max(num_blocks_1d, total_output_blocks))
+        parts = (
+            num_partitions
+            if num_partitions is not None
+            else recommended_partitions(n, block_size, workers)
         )
-        parts = num_partitions if num_partitions is not None else default_parts
         parts = max(1, parts)
 
         blocks_a = split_into_blocks(a, block_size)
@@ -143,8 +150,8 @@ def spark_block_matmul(
 
         t_action_start = time.perf_counter()
 
-        rdd_a = spark.sparkContext.parallelize(a_by_k, numSlices=min(parts, max(1, len(a_by_k))))
-        rdd_b = spark.sparkContext.parallelize(b_by_k, numSlices=min(parts, max(1, len(b_by_k))))
+        rdd_a = spark.sparkContext.parallelize(a_by_k, numSlices=parts)
+        rdd_b = spark.sparkContext.parallelize(b_by_k, numSlices=parts)
 
         def emit_partial_products(record):
             _init_blas_single_thread()
@@ -159,15 +166,15 @@ def spark_block_matmul(
             _init_blas_single_thread()
             return acc + nxt
 
-        reduce_parts = min(parts, max(1, total_output_blocks))
         result_blocks_list = (
-            rdd_a.cogroup(rdd_b, numPartitions=min(parts, max(1, num_blocks_1d)))
+            rdd_a.cogroup(rdd_b, numPartitions=parts)
             .flatMap(emit_partial_products)
-            .reduceByKey(add_blocks, numPartitions=reduce_parts)
+            .reduceByKey(add_blocks, numPartitions=parts)
             .collect()
         )
 
         t_action_end = time.perf_counter()
+        rest_metrics = query_spark_rest_metrics()
 
         blocks_c: BlockMap = {idx: blk for idx, blk in result_blocks_list}
         c = assemble_from_blocks(blocks_c, n, block_size, dtype=blocks_c[(0, 0)].dtype)
@@ -180,8 +187,12 @@ def spark_block_matmul(
         "end_to_end_s": t_end - t_start,
         "num_blocks_1d": float(num_blocks_1d),
         "active_k_keys": float(num_blocks_1d),
-        "num_partitions": float(reduce_parts),
+        "num_partitions": float(parts),
         "est_shuffle_mb": float(estimate_shuffle_bytes(n, block_size) / (1024**2)),
         "peak_rss_mb": peak_rss_mb,
+        "rest_shuffle_read_bytes": float(rest_metrics["shuffle_read_bytes"]),
+        "rest_shuffle_write_bytes": float(rest_metrics["shuffle_write_bytes"]),
+        "rest_stage_run_time_ms": float(rest_metrics["stage_run_time_ms_sum"]),
+        "rest_stages_count": float(rest_metrics["stages_count"]),
     }
     return c, timings

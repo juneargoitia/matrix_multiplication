@@ -15,6 +15,7 @@ BlockIndex = Tuple[int, int]
 BlockMap = Dict[BlockIndex, np.ndarray]
 
 UINT32_MASK = 0xFFFFFFFF
+TWO_POW_32 = float(1 << 32)
 
 class Xorshift32:
 
@@ -30,23 +31,9 @@ class Xorshift32:
         self.state = x
         return x
 
-    def draw_cell_int(self, low: int = 1, high: int = 10) -> int:
-        _d1 = self.next_u32()
-        _d2 = self.next_u32()
-        d3 = self.next_u32()
-        span = high - low + 1
-        return low + (d3 % span)
-
-
-def generate_matrix_xorshift(n: int, seed: int = 42, low: int = 1, high: int = 10) -> np.ndarray:
-    if n <= 0:
-        raise ValueError("Matrix dimension n must be positive.")
-    rng = Xorshift32(seed=seed)
-    out = np.empty((n, n), dtype=np.int64)
-    for i in range(n):
-        for j in range(n):
-            out[i, j] = rng.draw_cell_int(low=low, high=high)
-    return out
+    def u32_to_1_to_10(self, u: int) -> int:
+        val = int(math.floor((u / TWO_POW_32) * 10.0)) + 1
+        return min(10, max(1, val))
 
 
 def generate_pair(
@@ -57,9 +44,10 @@ def generate_pair(
     if n <= 0:
         raise ValueError("Matrix dimension n must be positive.")
 
+    gen_tag = "a3xorshift_v1"
     if cache_dir is not None:
         cache_dir.mkdir(parents=True, exist_ok=True)
-        cache_file = cache_dir / f"pair_xorshift_n{n}_seed{seed}.npz"
+        cache_file = cache_dir / f"pair_{gen_tag}_n{n}_seed{seed}.npz"
         if cache_file.exists():
             data = np.load(cache_file)
             return data["a"], data["b"]
@@ -70,10 +58,11 @@ def generate_pair(
 
     for i in range(n):
         for j in range(n):
-            a[i, j] = rng.draw_cell_int(1, 10)
-    for i in range(n):
-        for j in range(n):
-            b[i, j] = rng.draw_cell_int(1, 10)
+            u_a = rng.next_u32()
+            u_b = rng.next_u32()
+            _u_prob = rng.next_u32()
+            a[i, j] = rng.u32_to_1_to_10(u_a)
+            b[i, j] = rng.u32_to_1_to_10(u_b)
 
     if cache_dir is not None:
         np.savez_compressed(cache_file, a=a, b=b)
@@ -94,10 +83,10 @@ def compute_checksums(matrix: np.ndarray) -> Tuple[int, int]:
 def compare_with_a3_checksums(
     actual: Tuple[int, int],
     a3_expected: Optional[Tuple[int, int]],
-) -> Optional[bool]:
+) -> str:
     if a3_expected is None:
-        return None
-    return actual == a3_expected
+        return ""
+    return "true" if actual == a3_expected else "false"
 
 
 def split_into_blocks(matrix: np.ndarray, block_size: int) -> BlockMap:
