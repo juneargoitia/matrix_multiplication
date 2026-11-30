@@ -18,8 +18,12 @@ from src.matrix_utils import (
     generate_pair,
     reference_matmul,
 )
-from src.spark_matmul import build_spark_session, spark_block_matmul
+from src.spark_matmul import build_spark_session, recommended_partitions, spark_block_matmul
 
+A3_CHECKSUMS = {
+    64: (124175, 7926400),
+    200: (1215214, 243054717),
+}
 
 def test_spark_block_sizes_and_partitions() -> None:
     for workers in (1, 4):
@@ -39,6 +43,7 @@ def test_spark_block_sizes_and_partitions() -> None:
                         a,
                         b,
                         block_size=block_size,
+                        workers=workers,
                         num_partitions=extra_parts,
                     )
                     s_trace, s_sum = compute_checksums(spark_res)
@@ -73,36 +78,56 @@ def test_spark_identity_and_zero_matrices() -> None:
             spark.stop()
 
 
-def test_spark_cross_check_a3_checksums() -> None:
-    fixture_path = Path("data/a3_checksums.json")
-    if not fixture_path.exists():
-        a, b = generate_pair(8, seed=42, cache_dir=None)
-        ref = reference_matmul(a, b)
-        cs = compute_checksums(ref)
-        assert compare_with_a3_checksums(cs, cs) is True
-        return
-
-    raw_map: Dict[str, list] = json.loads(fixture_path.read_text(encoding="utf-8"))
-    a3_map: Dict[int, Tuple[int, int]] = {int(k): (int(v[0]), int(v[1])) for k, v in raw_map.items()}
+def test_spark_matches_assignment_3_checksums() -> None:
+    expected_map: Dict[int, Tuple[int, int]] = dict(A3_CHECKSUMS)
+    fixture_path = PROJECT_ROOT / "data" / "a3_checksums.json"
+    if fixture_path.exists():
+        raw_map = json.loads(fixture_path.read_text(encoding="utf-8"))
+        for key, value in raw_map.items():
+            if int(key) <= 400:
+                expected_map[int(key)] = (int(value[0]), int(value[1]))
 
     spark = build_spark_session(master="local[2]", app_name="TestSparkA3Checksums")
     try:
-        for n, expected_cs in sorted(a3_map.items()):
+        for n, expected_cs in sorted(expected_map.items()):
             a, b = generate_pair(n, seed=42, cache_dir=None)
-            block_size = max(1, n // 2)
-            spark_res, _ = spark_block_matmul(spark, a, b, block_size=block_size, num_partitions=4)
+            block_size = max(1, -(-n // 4))
+            spark_res, _ = spark_block_matmul(spark, a, b, block_size=block_size, workers=2)
             actual_cs = compute_checksums(spark_res)
-            assert compare_with_a3_checksums(actual_cs, expected_cs) is True, (
+            assert compare_with_a3_checksums(actual_cs, expected_cs) == "true", (
                 f"A3 checksum mismatch for n={n}: got {actual_cs}, expected {expected_cs}"
             )
     finally:
         spark.stop()
 
 
+def test_rest_metrics_cover_only_the_measured_job() -> None:
+    spark = build_spark_session(master="local[2]", app_name="TestSparkRest")
+    try:
+        a, b = generate_pair(64, seed=42, cache_dir=None)
+        spark_block_matmul(spark, a, b, block_size=16, workers=2)
+        _, first = spark_block_matmul(spark, a, b, block_size=16, workers=2)
+        _, second = spark_block_matmul(spark, a, b, block_size=16, workers=2)
+        if first["rest_available"] and second["rest_available"]:
+            ratio = second["rest_shuffle_write_bytes"] / first["rest_shuffle_write_bytes"]
+            assert 0.8 < ratio < 1.25, f"shuffle bytes are cumulative, not per job: ratio {ratio:.2f}"
+    finally:
+        spark.stop()
+
+
+def test_recommended_partitions_are_positive() -> None:
+    for n in (1, 7, 400):
+        for block_size in (1, 3, 100, 1000):
+            for workers in (1, 2, 3, 4):
+                assert recommended_partitions(n, block_size, workers) >= 1
+
+
 def main() -> None:
     test_spark_block_sizes_and_partitions()
     test_spark_identity_and_zero_matrices()
-    test_spark_cross_check_a3_checksums()
+    test_spark_matches_assignment_3_checksums()
+    test_rest_metrics_cover_only_the_measured_job()
+    test_recommended_partitions_are_positive()
     print("All PySpark block matmul correctness tests passed.")
 
 

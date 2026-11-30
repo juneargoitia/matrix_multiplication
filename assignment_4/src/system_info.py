@@ -61,7 +61,45 @@ def get_process_tree_rss_mb(root_pid: Optional[int] = None) -> Dict[str, Any]:
     }
 
 
-def query_spark_rest_metrics(base_url: str = "http://localhost:4040") -> Dict[str, Any]:
+def get_cpu_model() -> str:
+    """Real CPU model name (platform.processor() only gives a generic family string on Windows)."""
+    try:
+        if platform.system() == "Windows":
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_Processor).Name"],
+                capture_output=True, text=True, check=False, timeout=15, errors="replace",
+            )
+            name = (proc.stdout or "").strip().splitlines()
+            if name:
+                return name[0].strip()
+        elif os.path.exists("/proc/cpuinfo"):
+            with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if line.lower().startswith("model name"):
+                        return line.split(":", 1)[1].strip()
+    except Exception:
+        pass
+    return platform.processor() or "unknown"
+
+
+def get_power_plan() -> str:
+    if platform.system() != "Windows":
+        return "n/a"
+    try:
+        proc = subprocess.run(["powercfg", "/getactivescheme"], capture_output=True, text=True,
+                                check=False, timeout=10, errors="replace")
+        return (proc.stdout or "").strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def query_spark_rest_metrics(base_url: Optional[str] = None) -> Dict[str, Any]:
+    """Cumulative stage metrics of the running Spark application (all jobs so far).
+
+    Use the difference of two calls to isolate one job. `rest_available` is False when the UI could not be queried;
+    in that case the numeric fields are 0 and MUST NOT be interpreted as real zeros.
+    """
+    base_url = (base_url or "http://localhost:4040").rstrip("/")
     empty: Dict[str, Any] = {
         "rest_available": False,
         "app_id": "",
@@ -109,6 +147,8 @@ def collect_system_info() -> Dict[str, Any]:
         "os_version": platform.version(),
         "machine": platform.machine(),
         "processor": platform.processor(),
+        "cpu_model": get_cpu_model(),
+        "power_plan": get_power_plan(),
         "physical_cores": physical_cores if physical_cores is not None else -1,
         "logical_cores": logical_cores if logical_cores is not None else -1,
         "ram_total_gb": round(vm.total / (1024**3), 2),

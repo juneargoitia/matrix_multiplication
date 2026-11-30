@@ -3,234 +3,216 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+import matplotlib
+
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
 import numpy as np
 
-def asymmetric_iqr_yerr(
-    df: pd.DataFrame,
-    median_col: str,
-    q25_col: str,
-    q75_col: str,
-    iqr_col: Optional[str] = None,
-) -> Optional[np.ndarray]:
-    med = pd.to_numeric(df[median_col], errors="coerce")
-    if q25_col in df.columns and q75_col in df.columns:
-        q25 = pd.to_numeric(df[q25_col], errors="coerce")
-        q75 = pd.to_numeric(df[q75_col], errors="coerce")
-        low = np.maximum(0.0, (med - q25).to_numpy(dtype=float))
-        high = np.maximum(0.0, (q75 - med).to_numpy(dtype=float))
-        if np.all(np.isnan(low)) and np.all(np.isnan(high)):
-            return None
-        return np.vstack([np.nan_to_num(low, nan=0.0), np.nan_to_num(high, nan=0.0)])
+SPARK = "spark_block_int64"
+NUMPY = "numpy_int64_seq"
+LOCAL = "local_block_int64"
 
-    if iqr_col and iqr_col in df.columns:
-        iqr = pd.to_numeric(df[iqr_col], errors="coerce").to_numpy(dtype=float)
-        if np.all(np.isnan(iqr)):
-            return None
-        half = np.maximum(0.0, np.nan_to_num(iqr, nan=0.0) / 2.0)
-        return np.vstack([half, half])
 
-    return None
+def _num(df: pd.DataFrame, col: str) -> pd.Series:
+    if col not in df.columns:
+        return pd.Series(np.nan, index=df.index)
+    return pd.to_numeric(df[col], errors="coerce")
 
-def plot_time_vs_workers(df: pd.DataFrame, output_dir: Path) -> Path:
-    spark_df = df[df["method"] == "spark_block_int64"].copy()
-    fig, ax = plt.subplots(figsize=(8.0, 5.0))
 
-    for (n_val, b_val), grp in spark_df.groupby(["n", "block_size"], sort=True):
-        g = grp.sort_values("workers")
-        y = pd.to_numeric(g["action_median_s"], errors="coerce")
-        yerr = asymmetric_iqr_yerr(g, "action_median_s", "action_q25_s", "action_q75_s", "action_iqr_s")
-        ax.errorbar(
-            g["workers"],
-            y,
-            yerr=yerr,
-            marker="o",
-            capsize=4,
-            label=f"Spark n={n_val}, b={b_val}",
-        )
+def iqr_yerr(g: pd.DataFrame, med: str, q25: str, q75: str) -> Optional[np.ndarray]:
+    if q25 not in g.columns or q75 not in g.columns:
+        return None
+    m, lo, hi = _num(g, med), _num(g, q25), _num(g, q75)
+    low = np.nan_to_num(np.maximum(0.0, (m - lo).to_numpy(float)), nan=0.0)
+    high = np.nan_to_num(np.maximum(0.0, (hi - m).to_numpy(float)), nan=0.0)
+    if not (low.any() or high.any()):
+        return None
+    return np.vstack([low, high])
 
-    ax.set_title("Strong Scaling: Execution Time vs. Workers (median & IQR)")
-    ax.set_xlabel("Worker slots k (local[k])")
-    ax.set_ylabel("Spark action time (s)")
-    ax.grid(True, linestyle="--", alpha=0.5)
-    ax.legend(fontsize=8)
-    fig.tight_layout()
 
-    out = output_dir / "time_vs_workers.png"
-    fig.savefig(out, dpi=300)
+def _panels(spark: pd.DataFrame, title: str, ylabel: str):
+    """One axis per blocks_per_dim (shared y), returns fig, list of (nb, ax)."""
+    nbs = sorted(spark["blocks_per_dim"].dropna().unique())
+    nbs = nbs or [None]
+    fig, axes = plt.subplots(1, len(nbs), figsize=(5.2 * len(nbs), 4.6), squeeze=False, sharey=True)
+    fig.suptitle(title, fontsize=11)
+    axes[0][0].set_ylabel(ylabel)
+    return fig, list(zip(nbs, axes[0]))
+
+
+def _sub(spark: pd.DataFrame, nb) -> pd.DataFrame:
+    return spark if nb is None else spark[spark["blocks_per_dim"] == nb]
+
+
+def _finish(fig, out: Path) -> Path:
+    fig.tight_layout(rect=(0, 0, 1, 0.94))
+    fig.savefig(out, dpi=200)
     plt.close(fig)
     return out
 
 
-def plot_speedup_vs_workers(df: pd.DataFrame, output_dir: Path) -> Path:
-    spark_df = df[df["method"] == "spark_block_int64"].copy()
-    fig, ax = plt.subplots(figsize=(8.0, 5.0))
-
-    all_workers = sorted(spark_df["workers"].dropna().unique())
-    if all_workers:
-        ax.plot(all_workers, all_workers, linestyle="--", color="gray", label="Ideal linear speedup (S=k)")
-
-    for (n_val, b_val), grp in spark_df.groupby(["n", "block_size"], sort=True):
-        g = grp.sort_values("workers")
-        ax.plot(
-            g["workers"],
-            pd.to_numeric(g["speedup_vs_w1"], errors="coerce"),
-            marker="o",
-            label=f"n={n_val}, b={b_val}",
-        )
-
-    ax.set_title("Speedup vs. Workers (relative to workers = 1)")
-    ax.set_xlabel("Worker slots k (local[k])")
-    ax.set_ylabel("Speedup S_k = T_1 / T_k")
-    ax.grid(True, linestyle="--", alpha=0.5)
-    ax.legend(fontsize=8)
-    fig.tight_layout()
-
-    out = output_dir / "speedup_vs_workers.png"
-    fig.savefig(out, dpi=300)
-    plt.close(fig)
-    return out
-
-
-def plot_efficiency_vs_workers(df: pd.DataFrame, output_dir: Path) -> Path:
-    spark_df = df[df["method"] == "spark_block_int64"].copy()
-    fig, ax = plt.subplots(figsize=(8.0, 5.0))
-
-    for (n_val, b_val), grp in spark_df.groupby(["n", "block_size"], sort=True):
-        g = grp.sort_values("workers")
-        ax.plot(
-            g["workers"],
-            pd.to_numeric(g["efficiency_vs_w1"], errors="coerce"),
-            marker="s",
-            label=f"n={n_val}, b={b_val}",
-        )
-
-    ax.axhline(1.0, linestyle="--", color="gray", label="Ideal efficiency (1.0)")
-    ax.set_title("Parallel Efficiency vs. Workers (relative to workers = 1)")
-    ax.set_xlabel("Worker slots k (local[k])")
-    ax.set_ylabel("Efficiency E_k = S_k / k")
-    ax.grid(True, linestyle="--", alpha=0.5)
-    ax.legend(fontsize=8)
-    fig.tight_layout()
-
-    out = output_dir / "efficiency_vs_workers.png"
-    fig.savefig(out, dpi=300)
-    plt.close(fig)
-    return out
-
-
-def plot_baseline_comparison(df: pd.DataFrame, output_dir: Path) -> Path:
-    sizes = sorted(df["n"].dropna().unique())
-    n_cols = max(1, len(sizes))
-    fig, axes = plt.subplots(nrows=1, ncols=n_cols, figsize=(5.5 * n_cols, 4.5), squeeze=False)
-
-    for idx, n_val in enumerate(sizes):
-        ax = axes[0][idx]
-        sub = df[df["n"] == n_val].copy()
-        labels: List[str] = []
-        medians: List[float] = []
-        lows: List[float] = []
-        highs: List[float] = []
-
-        for _, row in sub.sort_values(["method", "block_size", "workers"]).iterrows():
-            med = pd.to_numeric(row.get("action_median_s"), errors="coerce")
-            if pd.isna(med):
-                continue
-            q25 = pd.to_numeric(row.get("action_q25_s"), errors="coerce")
-            q75 = pd.to_numeric(row.get("action_q75_s"), errors="coerce")
-            m_name = str(row["method"])
-            if m_name == "numpy_int64_seq":
-                lbl = "NumPy int64"
-            elif m_name == "local_block_int64":
-                lbl = f"Local b={int(row['block_size'])}"
-            else:
-                lbl = f"Spark b={int(row['block_size'])} w={int(row['workers'])}"
-
-            labels.append(lbl)
-            medians.append(float(med))
-            lows.append(float(max(0.0, med - q25)) if pd.notna(q25) else 0.0)
-            highs.append(float(max(0.0, q75 - med)) if pd.notna(q75) else 0.0)
-
-        x_pos = np.arange(len(labels))
-        ax.bar(x_pos, medians, yerr=[lows, highs], capsize=3)
-        ax.set_xticks(x_pos)
-        ax.set_xticklabels(labels, rotation=35, ha="right", fontsize=8)
+def plot_time(df: pd.DataFrame, outdir: Path) -> Path:
+    spark = df[df["method"] == SPARK]
+    numpy_base = df[df["method"] == NUMPY].groupby("n")["action_median_s"].median()
+    fig, panels = _panels(spark, "Strong scaling: Spark time vs worker slots (median, IQR bars)", "Spark action time (s, log)")
+    for nb, ax in panels:
+        sub = _sub(spark, nb)
+        for i, (n, g) in enumerate(sub.groupby("n")):
+            g = g.sort_values("workers")
+            color = f"C{i}"
+            ax.errorbar(g["workers"], _num(g, "action_median_s"), yerr=iqr_yerr(g, "action_median_s", "action_q25_s", "action_q75_s"),
+                        marker="o", capsize=3, color=color, label=f"Spark n={n}")
+            if n in numpy_base.index:
+                ax.axhline(numpy_base[n], color=color, linestyle=":", linewidth=1)
         ax.set_yscale("log")
-        ax.set_title(f"Baseline Comparison (n = {int(n_val)})")
-        ax.set_ylabel("Time (s, log scale, IQR error)")
-        ax.grid(True, axis="y", linestyle="--", alpha=0.5)
+        ax.set_xlabel("Worker slots k (local[k])")
+        ax.set_xticks(sorted(sub["workers"].dropna().unique()))
+        ax.set_title(f"{int(nb)}x{int(nb)} blocks" if nb is not None else "")
+        ax.grid(True, linestyle="--", alpha=0.4)
+    panels[0][1].plot([], [], color="gray", linestyle=":", label="NumPy int64 sequential (same colour = same n)")
+    panels[0][1].legend(fontsize=7)
+    return _finish(fig, outdir / "time_vs_workers.png")
 
+
+def plot_speedup(df: pd.DataFrame, outdir: Path) -> Path:
+    spark = df[df["method"] == SPARK]
+    fig, panels = _panels(spark, "Strong scaling: speedup S = T(local[1]) / T(local[k])", "Speedup")
+    for nb, ax in panels:
+        sub = _sub(spark, nb)
+        ks = sorted(sub["workers"].dropna().unique())
+        ax.plot(ks, ks, linestyle="--", color="gray", label="ideal S = k")
+        bound = sub.groupby("workers")["task_bound_speedup"].first()
+        if bound.notna().any():
+            ax.plot(bound.index, bound.values, marker="x", color="black", linestyle=":", linewidth=1,
+                    label="bound from nb tasks: nb / ceil(nb/k)")
+        for i, (n, g) in enumerate(sub.groupby("n")):
+            g = g.sort_values("workers")
+            ax.plot(g["workers"], _num(g, "speedup_vs_w1"), marker="o", color=f"C{i}", label=f"n={n}")
+        ax.set_xlabel("Worker slots k")
+        ax.set_xticks(ks)
+        ax.set_title(f"{int(nb)}x{int(nb)} blocks" if nb is not None else "")
+        ax.grid(True, linestyle="--", alpha=0.4)
+    panels[0][1].legend(fontsize=7)
+    return _finish(fig, outdir / "speedup_vs_workers.png")
+
+
+def plot_efficiency(df: pd.DataFrame, outdir: Path) -> Path:
+    spark = df[df["method"] == SPARK]
+    fig, panels = _panels(spark, "Parallel efficiency E = S / k", "Efficiency")
+    for nb, ax in panels:
+        sub = _sub(spark, nb)
+        for i, (n, g) in enumerate(sub.groupby("n")):
+            g = g.sort_values("workers")
+            ax.plot(g["workers"], _num(g, "efficiency_vs_w1"), marker="s", color=f"C{i}", label=f"n={n}")
+        ax.axhline(1.0, linestyle="--", color="gray", label="ideal 1.0")
+        ax.set_xlabel("Worker slots k")
+        ax.set_xticks(sorted(sub["workers"].dropna().unique()))
+        ax.set_title(f"{int(nb)}x{int(nb)} blocks" if nb is not None else "")
+        ax.grid(True, linestyle="--", alpha=0.4)
+    panels[0][1].legend(fontsize=7)
+    return _finish(fig, outdir / "efficiency_vs_workers.png")
+
+
+def plot_baselines(df: pd.DataFrame, outdir: Path) -> Path:
+    sizes = sorted(df["n"].dropna().unique())
+    fig, axes = plt.subplots(1, max(1, len(sizes)), figsize=(4.6 * max(1, len(sizes)), 4.4), squeeze=False)
+    fig.suptitle("Spark vs sequential baselines (median, IQR bars; same inputs, int64)", fontsize=11)
+    for ax, n in zip(axes[0], sizes):
+        sub = df[df["n"] == n]
+        labels: List[str] = []
+        vals: List[float] = []
+        errs: List[List[float]] = [[], []]
+        colors: List[str] = []
+        for _, r in sub.sort_values(["method", "block_size", "workers"]).iterrows():
+            m = pd.to_numeric(r.get("action_median_s"), errors="coerce")
+            if pd.isna(m):
+                continue
+            if r["method"] == NUMPY:
+                lab, col = "NumPy\nint64", "tab:gray"
+            elif r["method"] == LOCAL:
+                lab, col = f"local block\nb={int(r['block_size'])}", "tab:green"
+            else:
+                lab, col = f"Spark b={int(r['block_size'])}\nk={int(r['workers'])}", "tab:blue"
+            q25, q75 = pd.to_numeric(r.get("action_q25_s"), errors="coerce"), pd.to_numeric(r.get("action_q75_s"), errors="coerce")
+            labels.append(lab); vals.append(m); colors.append(col)
+            errs[0].append(0.0 if pd.isna(q25) else max(0.0, m - q25))
+            errs[1].append(0.0 if pd.isna(q75) else max(0.0, q75 - m))
+        x = np.arange(len(vals))
+        ax.bar(x, vals, yerr=errs, color=colors, capsize=2)
+        ax.set_xticks(x)
+        ax.set_xticklabels(labels, rotation=90, fontsize=6)
+        ax.set_yscale("log")
+        ax.set_title(f"n={int(n)}")
+        ax.set_ylabel("time (s, log)")
+        ax.grid(True, axis="y", linestyle="--", alpha=0.4)
+    return _finish(fig, outdir / "baseline_comparison.png")
+
+
+def plot_shuffle(df: pd.DataFrame, outdir: Path) -> Optional[Path]:
+    spark = df[(df["method"] == SPARK) & (_num(df, "shuffle_write_mb_median") > 0)]
+    if spark.empty:
+        return None
+    one = spark.groupby(["n", "block_size"], as_index=False).agg(
+        measured=("shuffle_write_mb_median", "median"), estimated=("est_shuffle_mb", "first"))
+    fig, ax = plt.subplots(figsize=(6.0, 4.6))
+    ax.scatter(one["estimated"], one["measured"], color="tab:blue")
+    for _, r in one.iterrows():
+        ax.annotate(f"n={int(r['n'])}\nb={int(r['block_size'])}", (r["estimated"], r["measured"]), fontsize=6)
+    lim = [min(one["estimated"].min(), one["measured"].min()) * 0.8, max(one["estimated"].max(), one["measured"].max()) * 1.2]
+    ax.plot(lim, lim, linestyle="--", color="gray", label="measured = estimated")
+    ax.set_xscale("log"); ax.set_yscale("log")
+    ax.set_xlabel("Estimated shuffle volume (MB), nb * 8 * n^2")
+    ax.set_ylabel("Measured shuffle write (MB, Spark REST API)")
+    ax.set_title("Shuffle volume: measured vs analytical estimate")
+    ax.legend(fontsize=8); ax.grid(True, linestyle="--", alpha=0.4)
     fig.tight_layout()
-    out = output_dir / "baseline_comparison.png"
-    fig.savefig(out, dpi=300)
+    out = outdir / "shuffle_measured_vs_estimated.png"
+    fig.savefig(out, dpi=200)
     plt.close(fig)
     return out
 
 
-def plot_memory_rss(df: pd.DataFrame, output_dir: Path) -> Path:
-    spark_df = df[df["method"] == "spark_block_int64"].copy()
-    fig, ax = plt.subplots(figsize=(8.0, 5.0))
-
-    for (n_val, b_val), grp in spark_df.groupby(["n", "block_size"], sort=True):
-        g = grp.sort_values("workers")
-        y = pd.to_numeric(g["rss_median_mb"], errors="coerce")
-        yerr = asymmetric_iqr_yerr(g, "rss_median_mb", "rss_q25_mb", "rss_q75_mb", "rss_iqr_mb")
-        ax.errorbar(
-            g["workers"],
-            y,
-            yerr=yerr,
-            marker="d",
-            capsize=4,
-            label=f"n={n_val}, b={b_val}",
-        )
-
-    ax.set_title("Process-Tree Peak RSS vs. Workers (median & IQR)")
-    ax.set_xlabel("Worker slots k (local[k])")
-    ax.set_ylabel("Peak RSS (MB)")
-    ax.grid(True, linestyle="--", alpha=0.5)
-    ax.legend(fontsize=8)
-    fig.tight_layout()
-
-    out = output_dir / "memory_rss_vs_workers.png"
-    fig.savefig(out, dpi=300)
-    plt.close(fig)
-    return out
+def plot_memory(df: pd.DataFrame, outdir: Path) -> Path:
+    spark = df[df["method"] == SPARK]
+    numpy_rss = df[df["method"] == NUMPY].groupby("n")["rss_median_mb"].median()
+    fig, panels = _panels(spark, "Peak memory (RSS, whole process tree) vs worker slots", "Peak RSS (MB)")
+    for nb, ax in panels:
+        sub = _sub(spark, nb)
+        for i, (n, g) in enumerate(sub.groupby("n")):
+            g = g.sort_values("workers")
+            ax.errorbar(g["workers"], _num(g, "rss_median_mb"), yerr=iqr_yerr(g, "rss_median_mb", "rss_q25_mb", "rss_q75_mb"),
+                        marker="o", capsize=3, color=f"C{i}", label=f"Spark n={n}")
+            if n in numpy_rss.index and pd.notna(numpy_rss[n]):
+                ax.axhline(numpy_rss[n], color=f"C{i}", linestyle=":", linewidth=1)
+        ax.set_xlabel("Worker slots k")
+        ax.set_xticks(sorted(sub["workers"].dropna().unique()))
+        ax.set_title(f"{int(nb)}x{int(nb)} blocks" if nb is not None else "")
+        ax.grid(True, linestyle="--", alpha=0.4)
+    panels[0][1].legend(fontsize=7)
+    return _finish(fig, outdir / "memory_vs_workers.png")
 
 
-def main(argv: Optional[List[str]] = None) -> None:
-    parser = argparse.ArgumentParser(description="Generate benchmark plots from summary CSV.")
-    parser.add_argument(
-        "--input",
-        type=Path,
-        default=Path("results/tables/benchmark_summary.csv"),
-        help="Path to summary CSV.",
-    )
-    parser.add_argument(
-        "--output-dir",
-        type=Path,
-        default=Path("results/figures"),
-        help="Directory to save PNG figures.",
-    )
+def main(argv: List[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Plot benchmark figures from the summary CSV.")
+    parser.add_argument("--input", type=Path, default=Path("results/tables/benchmark_summary.csv"))
+    parser.add_argument("--output-dir", type=Path, default=Path("results/figures"))
     args = parser.parse_args(argv)
 
-    args.output_dir.mkdir(parents=True, exist_ok=True)
     df = pd.read_csv(args.input)
-
-    generated = [
-        plot_time_vs_workers(df, args.output_dir),
-        plot_speedup_vs_workers(df, args.output_dir),
-        plot_efficiency_vs_workers(df, args.output_dir),
-        plot_baseline_comparison(df, args.output_dir),
-        plot_memory_rss(df, args.output_dir),
-    ]
-    print("Generated figures:", ", ".join(str(p) for p in generated))
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    written = [plot_time(df, args.output_dir), plot_speedup(df, args.output_dir), plot_efficiency(df, args.output_dir),
+                plot_baselines(df, args.output_dir), plot_shuffle(df, args.output_dir), plot_memory(df, args.output_dir)]
+    for path in written:
+        if path:
+            print(f"Saved {path}")
 
 
 if __name__ == "__main__":

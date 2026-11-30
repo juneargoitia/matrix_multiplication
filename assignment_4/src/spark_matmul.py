@@ -81,6 +81,8 @@ def build_spark_session(
         SparkSession.builder.master(master)
         .appName(app_name)
         .config("spark.driver.memory", driver_memory)
+        .config("spark.ui.enabled", "true")
+        .config("spark.ui.showConsoleProgress", "false")
         .config("spark.pyspark.python", python_exe)
         .config("spark.pyspark.driver.python", python_exe)
         .config("spark.executorEnv.PYSPARK_PYTHON", python_exe)
@@ -91,7 +93,9 @@ def build_spark_session(
     if extra_conf:
         for key, value in extra_conf.items():
             builder = builder.config(key, value)
-    return builder.getOrCreate()
+    spark = builder.getOrCreate()
+    spark.sparkContext.setLogLevel("ERROR")
+    return spark
 
 
 def _init_blas_single_thread() -> None:
@@ -148,6 +152,9 @@ def spark_block_matmul(
             (k, (j, blk)) for (k, j), blk in blocks_b.items()
         ]
 
+        ui_url = spark.sparkContext.uiWebUrl
+        rest_before = query_spark_rest_metrics(ui_url)   # outside the timed region
+
         t_action_start = time.perf_counter()
 
         rdd_a = spark.sparkContext.parallelize(a_by_k, numSlices=parts)
@@ -174,11 +181,17 @@ def spark_block_matmul(
         )
 
         t_action_end = time.perf_counter()
-        rest_metrics = query_spark_rest_metrics()
 
         blocks_c: BlockMap = {idx: blk for idx, blk in result_blocks_list}
         c = assemble_from_blocks(blocks_c, n, block_size, dtype=blocks_c[(0, 0)].dtype)
         t_end = time.perf_counter()
+        
+        rest_after = query_spark_rest_metrics(ui_url)
+        for _ in range(10):
+            if rest_after["rest_available"] and rest_after["stages_count"] > rest_before["stages_count"]:
+                break
+            time.sleep(0.2)
+            rest_after = query_spark_rest_metrics(ui_url)
     finally:
         peak_rss_mb = sampler.stop()
 
@@ -190,9 +203,19 @@ def spark_block_matmul(
         "num_partitions": float(parts),
         "est_shuffle_mb": float(estimate_shuffle_bytes(n, block_size) / (1024**2)),
         "peak_rss_mb": peak_rss_mb,
-        "rest_shuffle_read_bytes": float(rest_metrics["shuffle_read_bytes"]),
-        "rest_shuffle_write_bytes": float(rest_metrics["shuffle_write_bytes"]),
-        "rest_stage_run_time_ms": float(rest_metrics["stage_run_time_ms_sum"]),
-        "rest_stages_count": float(rest_metrics["stages_count"]),
     }
+    rest_ok = bool(
+        rest_before["rest_available"]
+        and rest_after["rest_available"]
+        and rest_after["stages_count"] > rest_before["stages_count"]
+    )
+    timings["rest_available"] = rest_ok
+    if rest_ok:
+        timings["rest_shuffle_read_bytes"] = rest_after["shuffle_read_bytes"] - rest_before["shuffle_read_bytes"]
+        timings["rest_shuffle_write_bytes"] = rest_after["shuffle_write_bytes"] - rest_before["shuffle_write_bytes"]
+        timings["rest_stage_run_time_ms"] = rest_after["stage_run_time_ms_sum"] - rest_before["stage_run_time_ms_sum"]
+        timings["rest_stages_count"] = rest_after["stages_count"] - rest_before["stages_count"]
+    else:
+        for key in ("rest_shuffle_read_bytes", "rest_shuffle_write_bytes", "rest_stage_run_time_ms", "rest_stages_count"):
+            timings[key] = None
     return c, timings
