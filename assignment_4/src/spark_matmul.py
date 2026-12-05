@@ -110,9 +110,7 @@ def estimate_shuffle_bytes(n: int, block_size: int) -> int:
 
 def recommended_partitions(n: int, block_size: int, workers: int) -> int:
     nb = max(1, math.ceil(n / block_size))
-    total_out = nb * nb
-    target = max(nb, 4 * max(1, workers))
-    return max(1, min(target, max(total_out, 4 * max(1, workers))))
+    return max(1, min(nb, max(1, workers)))
 
 
 def spark_block_matmul(
@@ -153,7 +151,7 @@ def spark_block_matmul(
         ]
 
         ui_url = spark.sparkContext.uiWebUrl
-        rest_before = query_spark_rest_metrics(ui_url)   # outside the timed region
+        rest_before = query_spark_rest_metrics(ui_url)
 
         t_action_start = time.perf_counter()
 
@@ -185,7 +183,7 @@ def spark_block_matmul(
         blocks_c: BlockMap = {idx: blk for idx, blk in result_blocks_list}
         c = assemble_from_blocks(blocks_c, n, block_size, dtype=blocks_c[(0, 0)].dtype)
         t_end = time.perf_counter()
-        
+
         rest_after = query_spark_rest_metrics(ui_url)
         for _ in range(10):
             if rest_after["rest_available"] and rest_after["stages_count"] > rest_before["stages_count"]:

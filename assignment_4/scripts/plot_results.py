@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import argparse
-import sys
 from pathlib import Path
+import sys
 from typing import List, Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -13,8 +13,8 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import pandas as pd
 import numpy as np
+import pandas as pd
 
 SPARK = "spark_block_int64"
 NUMPY = "numpy_int64_seq"
@@ -169,7 +169,7 @@ def plot_shuffle(df: pd.DataFrame, outdir: Path) -> Optional[Path]:
     lim = [min(one["estimated"].min(), one["measured"].min()) * 0.8, max(one["estimated"].max(), one["measured"].max()) * 1.2]
     ax.plot(lim, lim, linestyle="--", color="gray", label="measured = estimated")
     ax.set_xscale("log"); ax.set_yscale("log")
-    ax.set_xlabel("Estimated shuffle volume (MB), nb * 8 * n^2")
+    ax.set_xlabel("Estimated shuffle volume (MB), nb * 8 * n^2 (uncompressed)")
     ax.set_ylabel("Measured shuffle write (MB, Spark REST API)")
     ax.set_title("Shuffle volume: measured vs analytical estimate")
     ax.legend(fontsize=8); ax.grid(True, linestyle="--", alpha=0.4)
@@ -209,7 +209,7 @@ def main(argv: List[str] | None = None) -> None:
     df = pd.read_csv(args.input)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     written = [plot_time(df, args.output_dir), plot_speedup(df, args.output_dir), plot_efficiency(df, args.output_dir),
-                plot_baselines(df, args.output_dir), plot_shuffle(df, args.output_dir), plot_memory(df, args.output_dir)]
+               plot_baselines(df, args.output_dir), plot_shuffle(df, args.output_dir), plot_memory(df, args.output_dir)]
     for path in written:
         if path:
             print(f"Saved {path}")

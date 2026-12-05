@@ -1,0 +1,37 @@
+{
+  "os": "Windows",
+  "os_release": "11",
+  "os_version": "10.0.26200",
+  "machine": "AMD64",
+  "processor": "AMD64 Family 23 Model 24 Stepping 1, AuthenticAMD",
+  "cpu_model": "AMD Ryzen 3 3200U with Radeon Vega Mobile Gfx",
+  "power_plan": "GUID de plan de energ\u00a1a: 381b4222-f694-41f0-9685-ff5bb260df2e  (Equilibrado)",
+  "physical_cores": 2,
+  "logical_cores": 4,
+  "ram_total_gb": 6.95,
+  "ram_available_gb": 2.92,
+  "python_version": "3.13.14",
+  "pyspark_version": "4.3.0",
+  "java_version": "openjdk version \"25.0.2\" 2026-01-20 LTS",
+  "driver_memory_budget": "2g",
+  "max_run_seconds_budget": 600.0,
+  "pause_s": 15.0,
+  "repetitions": 5,
+  "warmup_per_run": 1,
+  "sizes": [
+    400,
+    1000,
+    2000
+  ],
+  "block_ratios": [
+    4,
+    12
+  ],
+  "workers_list": [
+    1,
+    2,
+    4
+  ],
+  "isolation_mode": "separate_subprocess_per_run",
+  "execution_model_note": "local[k] runs k task slots inside a single JVM on one physical machine (not k separate hosts). Each run executes in a fresh child process (fresh JVM, fresh RSS)."
+}

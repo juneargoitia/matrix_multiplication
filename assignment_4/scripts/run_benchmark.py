@@ -3,13 +3,13 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import os
 import random
+import statistics
 import subprocess
 import sys
 import time
-import math
-import statistics
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -20,7 +20,7 @@ if str(PROJECT_ROOT) not in sys.path:
 os.environ.setdefault("PYSPARK_PYTHON", sys.executable)
 os.environ.setdefault("PYSPARK_DRIVER_PYTHON", sys.executable)
 for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
-    os.environ.setdefault(_var, "1")
+    os.environ.setdefault(_var, "1")  
 
 import numpy as np
 import psutil
@@ -82,14 +82,17 @@ RAW_COLUMNS = [
 def parse_int_list(raw: str) -> List[int]:
     return [int(item.strip()) for item in raw.split(",") if item.strip()]
 
+
 def block_size_for(n: int, ratio: int) -> int:
     return max(1, math.ceil(n / ratio))
+
 
 def load_checksum_json(path: Optional[Path]) -> Dict[int, Tuple[int, int]]:
     if path is None or not Path(path).exists():
         return {}
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     return {int(k): (int(v[0]), int(v[1])) for k, v in raw.items()}
+
 
 def ensure_reference_checksums(sizes: List[int], seed: int) -> Tuple[Dict[int, Tuple[int, int]], Path]:
     cache_path = PROJECT_ROOT / "data" / "cache" / f"ref_checksums_{GENERATOR_TAG}_seed{seed}.json"
@@ -107,6 +110,7 @@ def ensure_reference_checksums(sizes: List[int], seed: int) -> Tuple[Dict[int, T
         cache_path.write_text(json.dumps({str(k): list(v) for k, v in sorted(refs.items())}), encoding="utf-8")
     return refs, cache_path
 
+
 def load_completed_keys(csv_path: Path) -> set:
     completed = set()
     if not csv_path.exists():
@@ -114,15 +118,8 @@ def load_completed_keys(csv_path: Path) -> set:
     with csv_path.open("r", newline="", encoding="utf-8") as fh:
         for row in csv.DictReader(fh):
             if row.get("phase") == "measured" and row.get("status") == "ok":
-                completed.add(
-                    (
-                        str(row["method"]),
-                        int(row["n"]),
-                        int(row["block_size"]),
-                        int(row["workers"]),
-                        int(row["repetition"])
-                    )
-                )
+                completed.add((str(row["method"]), int(row["n"]), int(row["block_size"]),
+                               int(row["workers"]), int(row["repetition"])))
     return completed
 
 
@@ -138,6 +135,7 @@ def get_next_run_id(csv_path: Path) -> int:
                 continue
     return max_id + 1
 
+
 def append_row(csv_path: Path, row: Dict[str, Any]) -> None:
     file_exists = csv_path.exists()
     with csv_path.open("a", newline="", encoding="utf-8") as fh:
@@ -146,20 +144,24 @@ def append_row(csv_path: Path, row: Dict[str, Any]) -> None:
             writer.writeheader()
         writer.writerow(row)
 
+
 def kill_process_tree(pid: int) -> None:
     try:
         parent = psutil.Process(pid)
-        for chid in parent.children(recursive=True):
-            try:
-                ch.kill()
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                pass
+        victims = parent.children(recursive=True) + [parent]
+    except psutil.Error:
+        victims = []
+    for proc in victims:
         try:
-            parent.kill()
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            proc.kill()
+        except psutil.Error:
             pass
-    except (psutil.NoSuchProcess, psutil.AccessDenied):
-        pass
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=30)
+        except Exception:
+            pass
+
 
 def opt_int(value: Any) -> Any:
     return "" if value is None else int(value)
@@ -170,6 +172,7 @@ ENV_MODE = {
     "local_block_int64": "local_single_process",
     "spark_block_int64": "local[{w}]_single_jvm_isolated_proc",
 }
+
 
 def failure_payload(method: str, n: int, b_sz: int, workers: int, rep: int, warmup: int,
                     status: str, message: str, note: str) -> Dict[str, Any]:
@@ -205,9 +208,10 @@ def failure_payload(method: str, n: int, b_sz: int, workers: int, rep: int, warm
         "error_message": message,
     }
 
+
 def verify_candidate(method: str, candidate: np.ndarray, n: int, seed: int,
-                        a3_expected: Optional[Tuple[int, int]], ref_cs: Optional[Tuple[int, int]],
-                        full_matrix_max_n: int) -> Tuple[str, str, str, Tuple[int, int]]:
+                     a3_expected: Optional[Tuple[int, int]], ref_cs: Optional[Tuple[int, int]],
+                     full_matrix_max_n: int) -> Tuple[str, str, str, Tuple[int, int]]:
     cs = compute_checksums(candidate)
     a3_str = compare_with_a3_checksums(cs, a3_expected)
 
@@ -222,6 +226,7 @@ def verify_candidate(method: str, candidate: np.ndarray, n: int, seed: int,
         return "full_matrix_and_checksums", "true" if ok else "false", a3_str, cs
 
     return "reference_checksums", "true" if cs == ref_cs else "false", a3_str, cs
+
 
 def execute_single_task_in_process(args: argparse.Namespace) -> Dict[str, Any]:
     method, n, b_sz, workers, rep = args.method, args.n, args.block_size, args.workers, args.repetition
@@ -240,7 +245,6 @@ def execute_single_task_in_process(args: argparse.Namespace) -> Dict[str, Any]:
     sampler = RssSampler(interval_s=0.05)
     sampler.start()
     spark = None
-
     try:
         setup_s = 0.0
         if is_spark:
@@ -270,8 +274,7 @@ def execute_single_task_in_process(args: argparse.Namespace) -> Dict[str, Any]:
         peak_rss = max(sampler.stop(), float(t_dict.get("peak_rss_mb", 0.0)))
 
         v_mode, v_exact, a3_str, cs = verify_candidate(method, result_mat, n, seed, a3_map.get(n),
-                                                        ref_map.get(n), args.full_matrix_max_n)
-
+                                                       ref_map.get(n), args.full_matrix_max_n)
         return {
             "phase": "measured",
             "warmup_runs_before": warmup,
@@ -302,7 +305,6 @@ def execute_single_task_in_process(args: argparse.Namespace) -> Dict[str, Any]:
             "status": "ok",
             "error_message": "",
         }
-
     except BaseException as exc:
         sampler.stop()
         msg = f"{type(exc).__name__}: {exc}"
@@ -315,6 +317,7 @@ def execute_single_task_in_process(args: argparse.Namespace) -> Dict[str, Any]:
             except Exception:
                 pass
 
+
 def print_drift_report(csv_path: Path) -> None:
     rows = []
     with csv_path.open("r", newline="", encoding="utf-8") as fh:
@@ -322,7 +325,7 @@ def print_drift_report(csv_path: Path) -> None:
             if row.get("phase") == "measured" and row.get("status") == "ok" and row.get("spark_action_s"):
                 try:
                     rows.append((row["method"], int(row["n"]), int(row["block_size"]), int(row["workers"]),
-                                    float(row["elapsed_since_campaign_start_s"]), float(row["spark_action_s"])))
+                                 float(row["elapsed_since_campaign_start_s"]), float(row["spark_action_s"])))
                 except (ValueError, KeyError):
                     continue
     groups: Dict[tuple, List[float]] = {}
@@ -352,24 +355,23 @@ def print_drift_report(csv_path: Path) -> None:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Subprocess-isolated benchmark orchestrator.")
     p.add_argument("--sizes", type=str, default="400,800,1000,1500,2000",
-                    help="Matrix sizes (all must exist in Assignment 3: 100,200,400,800,1000,1500,2000).")
+                   help="Matrix sizes (all must exist in Assignment 3: 100,200,400,800,1000,1500,2000).")
     p.add_argument("--block-ratios", type=str, default="4,12",
-                    help="Blocks per dimension r: block_size = ceil(n / r). 12 is divisible by 1,2,3,4 workers.")
+                   help="Blocks per dimension r: block_size = ceil(n / r). 12 is divisible by 1,2,3,4 workers.")
     p.add_argument("--workers-list", type=str, default="1,2,3,4", help="Task slots k for local[k] (must include 1).")
     p.add_argument("--driver-memory", type=str, default="2g", help="Spark driver JVM heap.")
-    p.add_argument("--max-run-seconds", type=float, default=300.0,
-                    help="Hard timeout per child process (JVM start + warm-up + measured run + verification).")
+    p.add_argument("--max-run-seconds", type=float, default=600.0,
+                   help="Hard timeout per child process (JVM start + warm-up + measured run + verification).")
     p.add_argument("--repetitions", type=int, default=5, help="Measured repetitions per configuration.")
     p.add_argument("--warmup", type=int, default=1, help="Warm-up runs inside each child process.")
     p.add_argument("--pause-s", type=float, default=30.0, help="Pause between tasks (cool-down).")
     p.add_argument("--seed", type=int, default=42, help="Seed of the Xorshift32 generator (and of the task order).")
     p.add_argument("--full-matrix-max-n", type=int, default=400, help="Compare the full matrix up to this n.")
     p.add_argument("--a3-checksums", type=Path, default=None,
-                    help="JSON with Assignment 3 checksums (default: data/a3_checksums.json if it exists).")
+                   help="JSON with Assignment 3 checksums (default: data/a3_checksums.json if it exists).")
     p.add_argument("--output-csv", type=Path, default=Path("results/tables/benchmark_raw.csv"))
     p.add_argument("--resume", action="store_true", help="Skip tasks already recorded as ok in the CSV.")
 
-    # internal (child process)
     p.add_argument("--single-worker-task", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--method", type=str, default="numpy_int64_seq", help=argparse.SUPPRESS)
     p.add_argument("--n", type=int, default=100, help=argparse.SUPPRESS)
@@ -381,7 +383,7 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main(argv: List[str] | None = None) -> None:
+def main(argv: Optional[List[str]] = None) -> None:
     args = build_parser().parse_args(argv)
 
     if args.single_worker_task:
@@ -395,7 +397,6 @@ def main(argv: List[str] | None = None) -> None:
     sizes = parse_int_list(args.sizes)
     ratios = parse_int_list(args.block_ratios)
     workers_list = parse_int_list(args.workers_list)
-
     if 1 not in workers_list:
         sys.exit("ERROR: --workers-list must include 1 (needed for speedup and efficiency).")
 
@@ -403,14 +404,13 @@ def main(argv: List[str] | None = None) -> None:
     a3_map = load_checksum_json(a3_path)
     if a3_path is None:
         print("[warning] No Assignment 3 checksums found (run scripts/make_a3_checksums.py): "
-                "results will not be cross-checked with A3.")
+              "results will not be cross-checked with A3.")
 
-    # Reference checksums (once per size) and generator sanity check against A3, BEFORE any measurement.
     ref_map, ref_path = ensure_reference_checksums(sizes, args.seed)
     for n in sizes:
         if n in a3_map and ref_map[n] != a3_map[n]:
             sys.exit(f"ERROR: n={n}: the Python generator/product gives {ref_map[n]} but Assignment 3 gives {a3_map[n]}. "
-                        "The inputs are not the same as in A3: fix this before measuring.")
+                     "The inputs are not the same as in A3: fix this before measuring.")
     if a3_map:
         print(f"[setup] reference checksums agree with Assignment 3 for sizes {[n for n in sizes if n in a3_map]}")
 
@@ -428,7 +428,7 @@ def main(argv: List[str] | None = None) -> None:
         "sizes": sizes, "block_ratios": ratios, "workers_list": workers_list,
         "isolation_mode": "separate_subprocess_per_run",
         "execution_model_note": ("local[k] runs k task slots inside a single JVM on one physical machine (not k separate "
-                                    "hosts). Each run executes in a fresh child process (fresh JVM, fresh RSS)."),
+                                 "hosts). Each run executes in a fresh child process (fresh JVM, fresh RSS)."),
     })
     (args.output_csv.parent / "system_info.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
 
@@ -460,10 +460,10 @@ def main(argv: List[str] | None = None) -> None:
             res_file.unlink()
 
         cmd = [sys.executable, "-m", "scripts.run_benchmark", "--single-worker-task",
-                "--method", method, "--n", str(n), "--block-size", str(b_sz), "--workers", str(workers),
-                "--repetition", str(rep), "--seed", str(args.seed), "--warmup", str(args.warmup),
-                "--driver-memory", args.driver_memory, "--full-matrix-max-n", str(args.full_matrix_max_n),
-                "--ref-checksums", str(ref_path), "--result-json", str(res_file)]
+               "--method", method, "--n", str(n), "--block-size", str(b_sz), "--workers", str(workers),
+               "--repetition", str(rep), "--seed", str(args.seed), "--warmup", str(args.warmup),
+               "--driver-memory", args.driver_memory, "--full-matrix-max-n", str(args.full_matrix_max_n),
+               "--ref-checksums", str(ref_path), "--result-json", str(res_file)]
         if a3_path is not None:
             cmd += ["--a3-checksums", str(a3_path)]
 
@@ -475,14 +475,14 @@ def main(argv: List[str] | None = None) -> None:
                 payload = json.loads(res_file.read_text(encoding="utf-8"))
             else:
                 payload = failure_payload(method, n, b_sz, workers, rep, args.warmup, "error",
-                                            f"Subprocess exited with code {proc.returncode} without output.",
-                                            "subprocess_exited_without_payload")
+                                          f"Subprocess exited with code {proc.returncode} without output.",
+                                          "subprocess_exited_without_payload")
         except subprocess.TimeoutExpired:
             kill_process_tree(proc.pid)
             proc.wait()
             payload = failure_payload(method, n, b_sz, workers, rep, args.warmup, "timeout",
-                                        f"Subprocess killed after exceeding {args.max_run_seconds:g} s.",
-                                        "killed_on_timeout")
+                                      f"Subprocess killed after exceeding {args.max_run_seconds:g} s.",
+                                      "killed_on_timeout")
         finally:
             if res_file.exists():
                 try:
